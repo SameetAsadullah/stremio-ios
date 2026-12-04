@@ -26,6 +26,22 @@ log() { echo "$(date '+%F %T') $1"; }
 notify() { osascript -e "display notification \"$1\" with title \"Stremio reinstall\"" >/dev/null 2>&1 || true; }
 fail() { log "FAILED: $1"; notify "Failed: $1"; exit 1; }
 profile_field() { security cms -D -i "$1" 2>/dev/null | plutil -extract "$2" raw -o - - 2>/dev/null; }
+profile_devices() { security cms -D -i "$1" 2>/dev/null | plutil -extract ProvisionedDevices json -o - - 2>/dev/null; }
+
+# A free profile lasts 7 days from its creation and Xcode reuses it until then.
+# Removing the cached one makes Xcode fetch a new profile, so each install gets 7 full days.
+remove_cached_profile() {
+    for profile in "$PROFILES"/*.mobileprovision; do
+        [[ -f "$profile" ]] || continue
+        [[ "$(profile_field "$profile" Name)" == "iOS Team Provisioning Profile: $BUNDLE_ID" ]] && rm -f "$profile"
+    done
+    return 0
+}
+
+build() {
+    xcodebuild -project "$CHECKOUT/Stremio.xcodeproj" -scheme Stremio -configuration Debug \
+        -destination "$1" -derivedDataPath "$DERIVED" -allowProvisioningUpdates "${@:2}" -quiet build
+}
 
 # Fails when the device cannot be reached, for example when it is locked and idle or on another
 # network.
@@ -66,17 +82,31 @@ git -C "$CHECKOUT" clean -qfdx -e Frameworks/
 commit=$(git -C "$CHECKOUT" rev-parse --short HEAD)
 "$CHECKOUT/scripts/bootstrap.sh" || fail "framework download"
 
-# A free profile lasts 7 days from its creation and Xcode reuses it until then.
-# Removing the cached one makes Xcode fetch a new profile, so each install gets 7 full days.
-for profile in "$PROFILES"/*.mobileprovision; do
-    [[ -f "$profile" ]] || continue
-    [[ "$(profile_field "$profile" Name)" == "iOS Team Provisioning Profile: $BUNDLE_ID" ]] && rm -f "$profile"
-done
-
 (cd "$CHECKOUT" && xcodegen generate --quiet) || fail "xcodegen"
-xcodebuild -project "$CHECKOUT/Stremio.xcodeproj" -scheme Stremio -configuration Debug \
-    -destination "generic/platform=iOS" -derivedDataPath "$DERIVED" -allowProvisioningUpdates -quiet build \
-    || fail "build of $commit. Check the Apple ID in Xcode → Settings → Accounts."
+remove_cached_profile
+# After a new sign-in, the team has no registered devices, and a build for any iPhone cannot
+# register one. A build for the device itself registers it. Each registration needs a new profile,
+# because Xcode skips registration while a cached one exists.
+unregistered=()
+if build "generic/platform=iOS"; then
+    devices=$(profile_devices "$APP/embedded.mobileprovision")
+    for device in "${due[@]}"; do
+        [[ "$devices" == *"\"$device\""* ]] || unregistered+=("$device")
+    done
+else
+    unregistered=("${due[@]}")
+fi
+if (( ${#unregistered[@]} > 0 )); then
+    for device in "${unregistered[@]}"; do
+        name=$(device_name "$device")
+        log "$name: registering with the team"
+        remove_cached_profile
+        build "id=$device" -allowProvisioningDeviceRegistration \
+            || fail "registration of $name. Is it unlocked and on the same Wi-Fi?"
+    done
+    remove_cached_profile
+    build "generic/platform=iOS" || fail "build of $commit. Check the Apple ID in Xcode → Settings → Accounts."
+fi
 expiry=$(date -j -u -f "%Y-%m-%dT%H:%M:%SZ" "$(profile_field "$APP/embedded.mobileprovision" ExpirationDate)" +%s) \
     || fail "could not read the profile expiry of $commit"
 until_text=$(date -r "$expiry" '+%-d %b %H:%M')
