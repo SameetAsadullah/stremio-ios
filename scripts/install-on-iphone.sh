@@ -44,11 +44,12 @@ build() {
 }
 
 # Fails when the device cannot be reached, for example when it is locked and idle or on another
-# network.
-reachable() { xcrun devicectl device info details --device "$1" >/dev/null 2>&1; }
+# network. The time limit stops a device that never answers, for example one without its
+# developer disk image.
+reachable() { xcrun devicectl --timeout 30 device info details --device "$1" >/dev/null 2>&1; }
 
 device_name() {
-    xcrun devicectl device info details --device "$1" 2>/dev/null | sed -n 's/^ *• Device Name: //p' | head -1 | grep . || echo "$1"
+    xcrun devicectl --timeout 30 device info details --device "$1" 2>/dev/null | sed -n 's/^ *• Device Name: //p' | head -1 | grep . || echo "$1"
 }
 
 # The agent runs every 30 minutes, so a device that cannot be reached is only logged. It notifies
